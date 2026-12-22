@@ -10,67 +10,67 @@ permissions:
   contents: read
 
 concurrency:
-  group: nickmalai-android-build-${{ github.ref }}
+  group: nickmalai-android16-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build Android 16 APK
+    name: Build NickmalAI Android 16 APK
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android command-line tools
+      - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v4
 
-      - name: Install Android 16 SDK packages
+      - name: Install Android 16 SDK
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
 
-      - name: Verify Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
           test -d "$ANDROID_HOME/platforms/android-36"
           test -d "$ANDROID_HOME/build-tools/36.0.0"
-          echo "Android SDK API 36 and Build Tools 36.0.0 are installed."
+          echo "Verified Android SDK 36 and Build Tools 36.0.0."
 
-      - name: Locate or extract Android project
+      - name: Find and prepare Android project
+        id: project
         shell: bash
         run: |
           set -euo pipefail
 
           PROJECT_SETTINGS=""
 
-          # Case 1: source files have already been extracted into the repository.
+          # Prefer a Gradle project that is already extracted in the repository.
           PROJECT_SETTINGS="$(find . \
             -type d \( -name .git -o -name .gradle -o -name build \) -prune -o \
             -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
             -print -quit)"
 
-          # Case 2: the repository stores the source project as a ZIP.
-          # Select an archive only when its Gradle app module targets API 36.
+          # If the repository stores the project as a ZIP, inspect ZIP contents
+          # and select only a source archive whose app module targets API 36.
           if [[ -z "$PROJECT_SETTINGS" ]]; then
             APP_ARCHIVE=""
+
             while IFS= read -r candidate; do
               ZIP_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
               SETTINGS_ENTRY="$(printf '%s\n' "$ZIP_ENTRIES" | grep -E '(^|/)settings\.gradle(\.kts)?$' | head -n 1 || true)"
               APP_GRADLE_ENTRY="$(printf '%s\n' "$ZIP_ENTRIES" | grep -E '(^|/)app/build\.gradle\.kts$' | head -n 1 || true)"
 
-              if [[ -z "$SETTINGS_ENTRY" || -z "$APP_GRADLE_ENTRY" ]]; then
-                continue
-              fi
+              [[ -n "$SETTINGS_ENTRY" && -n "$APP_GRADLE_ENTRY" ]] || continue
 
               APP_GRADLE_CONTENT="$(unzip -p "$candidate" "$APP_GRADLE_ENTRY")"
               if grep -Eq 'compileSdk[[:space:]]*=[[:space:]]*36' <<< "$APP_GRADLE_CONTENT" \
@@ -78,19 +78,19 @@ jobs:
                 APP_ARCHIVE="$candidate"
                 break
               fi
-            done < <(find . -maxdepth 4 -type f -iname '*.zip' \
+            done < <(find . -maxdepth 5 -type f -iname '*.zip' \
                       -not -path './.git/*' | sort)
 
             if [[ -z "$APP_ARCHIVE" ]]; then
               echo "::error::No Android 16 source ZIP found. Upload NickmalAI_Android16_Source.zip to the repository root, or extract its project files into the repository."
-              echo "ZIP files found:"
-              find . -maxdepth 4 -type f -iname '*.zip' -not -path './.git/*' -print
-              echo "Repository files:"
+              echo "ZIP files in repository:"
+              find . -maxdepth 5 -type f -iname '*.zip' -not -path './.git/*' -print
+              echo "Repository file listing:"
               find . -maxdepth 4 -type f -not -path './.git/*' | sort | head -250
               exit 1
             fi
 
-            echo "Android 16 source archive selected: $APP_ARCHIVE"
+            echo "Selected Android 16 source: $APP_ARCHIVE"
             unzip -t "$APP_ARCHIVE"
             EXTRACT_DIR="$RUNNER_TEMP/nickmalai-source"
             mkdir -p "$EXTRACT_DIR"
@@ -102,7 +102,7 @@ jobs:
           fi
 
           if [[ -z "$PROJECT_SETTINGS" || ! -f "$PROJECT_SETTINGS" ]]; then
-            echo "::error::Gradle settings file was not found."
+            echo "::error::settings.gradle(.kts) was not found."
             exit 1
           fi
 
@@ -110,55 +110,89 @@ jobs:
           APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
 
           if [[ ! -f "$APP_GRADLE" ]]; then
-            echo "::error::app/build.gradle.kts was not found in $PROJECT_DIR"
-            find "$PROJECT_DIR" -maxdepth 3 -type f | sort | head -200
+            echo "::error::app/build.gradle.kts is missing from $PROJECT_DIR"
+            find "$PROJECT_DIR" -maxdepth 4 -type f | sort | head -200
             exit 1
           fi
 
-          if ! grep -Eq 'compileSdk[[:space:]]*=[[:space:]]*36' "$APP_GRADLE" \
-            || ! grep -Eq 'targetSdk[[:space:]]*=[[:space:]]*36' "$APP_GRADLE"; then
-            echo "::error::The selected project must use compileSdk = 36 and targetSdk = 36."
+          grep -Eq 'compileSdk[[:space:]]*=[[:space:]]*36' "$APP_GRADLE" || {
+            echo "::error::compileSdk must be 36 for this Android 16 build."
             exit 1
-          fi
+          }
+          grep -Eq 'targetSdk[[:space:]]*=[[:space:]]*36' "$APP_GRADLE" || {
+            echo "::error::targetSdk must be 36 for this Android 16 build."
+            exit 1
+          }
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Android project directory: $PROJECT_DIR"
-          echo "Gradle settings file: $PROJECT_SETTINGS"
+          echo "Project directory: $PROJECT_DIR"
+          echo "Project settings: $PROJECT_SETTINGS"
+          echo "App module configuration:"
+          sed -n '1,180p' "$APP_GRADLE"
 
-      - name: Set up Gradle 8.13
+      - name: Set up compatible Gradle 8.14.8
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.13'
+          gradle-version: '8.14.8'
 
-      - name: Verify Java and Gradle versions
+      - name: Verify build toolchain
         shell: bash
         run: |
           set -euo pipefail
           java -version
           gradle --version
+          sdkmanager --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0|platform-tools' || true
 
-      - name: Build debug APK
+      - name: Build debug APK and preserve full log
+        id: build
         shell: bash
         run: |
-          set -euo pipefail
-          gradle --no-daemon --stacktrace --console=plain \
-            -p "$PROJECT_DIR" \
-            clean :app:assembleDebug
+          set -uo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/build-logs"
 
-      - name: Verify APK output
+          set +e
+          gradle --no-daemon --stacktrace --console=plain --warning-mode=all \
+            -p "$PROJECT_DIR" \
+            clean :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"
+          BUILD_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          cp "$RUNNER_TEMP/gradle-build.log" \
+            "$GITHUB_WORKSPACE/build-logs/gradle-build.log"
+
+          if [[ "$BUILD_STATUS" -ne 0 ]]; then
+            echo "::error::Gradle build failed with exit code $BUILD_STATUS. Download the Build-Diagnostics artifact and inspect gradle-build.log."
+            exit "$BUILD_STATUS"
+          fi
+
+      - name: Verify APK exists
+        if: success()
         shell: bash
         run: |
           set -euo pipefail
           APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+
           if [[ ! -s "$APK" ]]; then
-            echo "::error::app-debug.apk was not created."
+            echo "::error::Gradle returned success but app-debug.apk was not found."
             find "$PROJECT_DIR/app/build/outputs" -maxdepth 6 -type f -print 2>/dev/null || true
             exit 1
           fi
+
+          echo "APK successfully generated:"
           ls -lh "$APK"
 
+      - name: Upload build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NickmalAI-Build-Diagnostics
+          path: build-logs/gradle-build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload Android 16 debug APK
-        uses: actions/upload-artifact@v7
+        if: success()
+        uses: actions/upload-artifact@v4
         with:
           name: NickmalAI-debug-apk-Android16
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk

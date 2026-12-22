@@ -1,73 +1,166 @@
 name: Build NickmalAI APK
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: nickmalai-android-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: Build Android APK
+    name: Build Android 16 APK
     runs-on: ubuntu-latest
+    timeout-minutes: 35
 
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v6
-        with:
-          ref: main
-          fetch-depth: 0
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v5
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
+      - name: Set up Android command-line tools
         uses: android-actions/setup-android@v4
-        with:
-          # "tools" is an obsolete SDK package and causes sdkmanager to fail.
-          packages: platform-tools
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+      - name: Install Android 16 SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Find Android project
+      - name: Verify Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$ANDROID_HOME/platforms/android-36"
+          test -d "$ANDROID_HOME/build-tools/36.0.0"
+          echo "Android SDK API 36 and Build Tools 36.0.0 are installed."
+
+      - name: Locate or extract Android project
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ -f "settings.gradle" || -f "settings.gradle.kts" ]]; then
-            PROJECT_DIR="."
-          else
-            SETTINGS_FILE="$(find . -maxdepth 4 -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.gradle/*' -print -quit)"
-            if [[ -z "$SETTINGS_FILE" ]]; then
-              echo "::error::Cannot find settings.gradle or settings.gradle.kts in the repository."
+          PROJECT_SETTINGS=""
+
+          # Case 1: source files have already been extracted into the repository.
+          PROJECT_SETTINGS="$(find . \
+            -type d \( -name .git -o -name .gradle -o -name build \) -prune -o \
+            -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -print -quit)"
+
+          # Case 2: the repository stores the source project as a ZIP.
+          # Select an archive only when its Gradle app module targets API 36.
+          if [[ -z "$PROJECT_SETTINGS" ]]; then
+            APP_ARCHIVE=""
+            while IFS= read -r candidate; do
+              ZIP_ENTRIES="$(unzip -Z1 "$candidate" 2>/dev/null || true)"
+              SETTINGS_ENTRY="$(printf '%s\n' "$ZIP_ENTRIES" | grep -E '(^|/)settings\.gradle(\.kts)?$' | head -n 1 || true)"
+              APP_GRADLE_ENTRY="$(printf '%s\n' "$ZIP_ENTRIES" | grep -E '(^|/)app/build\.gradle\.kts$' | head -n 1 || true)"
+
+              if [[ -z "$SETTINGS_ENTRY" || -z "$APP_GRADLE_ENTRY" ]]; then
+                continue
+              fi
+
+              APP_GRADLE_CONTENT="$(unzip -p "$candidate" "$APP_GRADLE_ENTRY")"
+              if grep -Eq 'compileSdk[[:space:]]*=[[:space:]]*36' <<< "$APP_GRADLE_CONTENT" \
+                && grep -Eq 'targetSdk[[:space:]]*=[[:space:]]*36' <<< "$APP_GRADLE_CONTENT"; then
+                APP_ARCHIVE="$candidate"
+                break
+              fi
+            done < <(find . -maxdepth 4 -type f -iname '*.zip' \
+                      -not -path './.git/*' | sort)
+
+            if [[ -z "$APP_ARCHIVE" ]]; then
+              echo "::error::No Android 16 source ZIP found. Upload NickmalAI_Android16_Source.zip to the repository root, or extract its project files into the repository."
+              echo "ZIP files found:"
+              find . -maxdepth 4 -type f -iname '*.zip' -not -path './.git/*' -print
               echo "Repository files:"
-              find . -maxdepth 3 -type f | sort | head -200
+              find . -maxdepth 4 -type f -not -path './.git/*' | sort | head -250
               exit 1
             fi
-            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+
+            echo "Android 16 source archive selected: $APP_ARCHIVE"
+            unzip -t "$APP_ARCHIVE"
+            EXTRACT_DIR="$RUNNER_TEMP/nickmalai-source"
+            mkdir -p "$EXTRACT_DIR"
+            unzip -q "$APP_ARCHIVE" -d "$EXTRACT_DIR"
+
+            PROJECT_SETTINGS="$(find "$EXTRACT_DIR" \
+              -type f \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -print -quit)"
+          fi
+
+          if [[ -z "$PROJECT_SETTINGS" || ! -f "$PROJECT_SETTINGS" ]]; then
+            echo "::error::Gradle settings file was not found."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(cd "$(dirname "$PROJECT_SETTINGS")" && pwd)"
+          APP_GRADLE="$PROJECT_DIR/app/build.gradle.kts"
+
+          if [[ ! -f "$APP_GRADLE" ]]; then
+            echo "::error::app/build.gradle.kts was not found in $PROJECT_DIR"
+            find "$PROJECT_DIR" -maxdepth 3 -type f | sort | head -200
+            exit 1
+          fi
+
+          if ! grep -Eq 'compileSdk[[:space:]]*=[[:space:]]*36' "$APP_GRADLE" \
+            || ! grep -Eq 'targetSdk[[:space:]]*=[[:space:]]*36' "$APP_GRADLE"; then
+            echo "::error::The selected project must use compileSdk = 36 and targetSdk = 36."
+            exit 1
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Android project directory: $PROJECT_DIR"
-          ls -la "$PROJECT_DIR"
+          echo "Gradle settings file: $PROJECT_SETTINGS"
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.13'
+
+      - name: Verify Java and Gradle versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          java -version
+          gradle --version
 
       - name: Build debug APK
         shell: bash
         run: |
           set -euo pipefail
-          gradle -p "$PROJECT_DIR" assembleDebug --stacktrace
+          gradle --no-daemon --stacktrace --console=plain \
+            -p "$PROJECT_DIR" \
+            clean :app:assembleDebug
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "$APK" ]]; then
+            echo "::error::app-debug.apk was not created."
+            find "$PROJECT_DIR/app/build/outputs" -maxdepth 6 -type f -print 2>/dev/null || true
+            exit 1
+          fi
+          ls -lh "$APK"
+
+      - name: Upload Android 16 debug APK
+        uses: actions/upload-artifact@v7
         with:
-          name: NickmalAI-debug-apk
+          name: NickmalAI-debug-apk-Android16
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
